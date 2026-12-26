@@ -1,1134 +1,928 @@
 #!/usr/bin/env python3
-"""AI Hub for Linux - Modern GTK UI + WebKitGTK services"""
+"""AI Hub for Linux - Qt6/QtWebEngine port of the Android AI Hub app.
 
-import os, sys, json, threading, urllib.request, urllib.error, re, warnings
-from urllib.parse import urlparse
-from datetime import datetime, timezone
+All-in-one AI assistants aggregator with tabbed interface, persistent sessions,
+privacy-first browsing, and Material Design-inspired UI.
 
-os.environ.setdefault('WEBKIT_DISABLE_COMPOSITING_MODE', '1')
-
-import gi
-gi.require_version('Gtk', '3.0')
-gi.require_version('WebKit2', '4.1')
-from gi.repository import Gtk, WebKit2, GLib, Gdk, Pango, Gio, GObject, GdkPixbuf
-warnings.filterwarnings('ignore', category=DeprecationWarning, module='gi')
-
-APP_ID = 'com.aihub.desktop'
-BASE = os.path.dirname(os.path.abspath(__file__))
-CFG_DIR = os.path.join(os.path.expanduser('~'), '.config', 'aihub-desktop')
-DATA_DIR = os.path.join(CFG_DIR, 'data')
-USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15'
-LOWERCASE_RE = re.compile(r'[^a-z0-9-]')
-WHITESPACE_RE = re.compile(r'\s+')
-COLOR_RE = re.compile(r'^[0-9A-Fa-f]{3,8}$')
-
-FALLBACK_DOMAINS = {
-    'google.com', 'accounts.google.com', 'oauth2.googleapis.com', 'recaptcha.google.com', 'www.google.com',
-    'gstatic.com', 'challenges.cloudflare.com', 'hcaptcha.com', 'api.hcaptcha.com', 'newassets.hcaptcha.com',
-    'arkoselabs.com', 'client-api.arkoselabs.com', 'funcaptcha.com', 'geetest.com',
-    'github.com', 'githubusercontent.com', 'login.microsoftonline.com', 'login.live.com', 'appleid.apple.com',
-    'auth0.com', 'facebook.com', 'graph.facebook.com', 'linkedin.com', 'recaptcha.net',
-    'googletagmanager.com', 'chatgpt.com', 'auth.openai.com', 'chat.openai.com', 'claude.ai',
-    'accounts.anthropic.com', 'gemini.google.com', 'ai.google.dev', 'perplexity.ai', 'z.ai',
-    'jsdelivr.net', 'cdnjs.cloudflare.com', 'fonts.googleapis.com', 'fonts.gstatic.com', 'unpkg.com',
-}
-
-DEFAULT_CONFIG = {
-    'blockingEnabled': True, 'maxActiveServices': 9, 'darkMode': True,
-    'enabledServices': ['chatgpt', 'claude', 'gemini'],
-    'favoriteServices': [], 'serviceOrder': [],
-    'lastActiveService': None, 'defaultService': '', 'loadLastOpenedAI': True,
-    'customJs': '', 'customCss': '', 'thirdPartyCookies': True, 'fontSize': 'medium',
-    'openExternalLinks': False,
-    'useSystemProxy': False,
-    'proxyEnabled': False, 'proxyType': 'http', 'proxyHost': '', 'proxyPort': '',
-    'lastUpdate': None, 'lastUpdateCheck': None, 'updateFrequencyDays': 3,
-    'remoteUrls': {
-        'services': 'https://raw.githubusercontent.com/SilentCoderHere/aihub-config-data/main/ai_services_list.json',
-        'rules': 'https://raw.githubusercontent.com/SilentCoderHere/aihub-config-data/main/domain_filtering_rules.json',
-    },
-}
-
-
-def gen_id(name):
-    if not name: return ''
-    return LOWERCASE_RE.sub('', WHITESPACE_RE.sub('', name.lower()))
-
-
-def sanitize_color(c):
-    if not c: return Gdk.RGBA(red=0.114, green=0.6, blue=0.953, alpha=1)
-    h = c.lstrip('#')
-    if COLOR_RE.match(h):
-        try:
-            rgba = Gdk.RGBA()
-            rgba.parse(c if '#' in c else '#' + c)
-            return rgba
-        except: pass
-    return Gdk.RGBA(red=0.114, green=0.6, blue=0.953, alpha=1)
-
-
-CSS = """
-/* Structural: sidebar panel */
-.sidebar-panel { border-right: 1px solid @borders; }
-
-/* Toolbar buttons: flat, compact */
-.tb-btn { background: transparent; border: none; border-radius: 4px; padding: 2px 6px; min-height: 0; font-size: 12px; }
-.tb-btn:hover { background: alpha(@theme_fg_color, 0.08); }
-.tb-icon-btn { padding: 2px 4px; }
-
-/* Category chips: pill shape */
-.cat-chip { background: alpha(@theme_fg_color, 0.06); border: 1px solid alpha(@theme_fg_color, 0.12); border-radius: 14px; padding: 2px 10px; font-size: 10px; font-weight: 500; }
-.cat-chip:hover { background: alpha(@theme_fg_color, 0.1); }
-.cat-chip:checked { background: @theme_selected_bg_color; color: @theme_selected_fg_color; border-color: @theme_selected_bg_color; }
-
-/* Service rows: subtle hover */
-.svc-row { border-radius: 6px; }
-.svc-row:hover { background: alpha(@theme_fg_color, 0.05); }
-.svc-open { background: alpha(@theme_selected_bg_color, 0.06); }
-.svc-active { background: alpha(@theme_selected_bg_color, 0.1); }
-
-/* Badges for pricing / privacy */
-.bdg-free { background: rgba(39,174,96,0.12); color: #27ae60; border: 1px solid rgba(39,174,96,0.2); border-radius: 10px; padding: 0 6px; font-size: 8px; font-weight: 600; }
-.bdg-freemium { background: rgba(246,116,0,0.12); color: #f67400; border: 1px solid rgba(246,116,0,0.2); border-radius: 10px; padding: 0 6px; font-size: 8px; font-weight: 600; }
-.bdg-paid { background: rgba(218,68,83,0.12); color: #da4453; border: 1px solid rgba(218,68,83,0.2); border-radius: 10px; padding: 0 6px; font-size: 8px; font-weight: 600; }
-.bdg-priv { background: rgba(39,174,96,0.1); color: #27ae60; border: 1px solid rgba(39,174,96,0.15); border-radius: 10px; padding: 0 6px; font-size: 8px; }
-.bdg-friendly { background: rgba(246,116,0,0.1); color: #f67400; border: 1px solid rgba(246,116,0,0.15); border-radius: 10px; padding: 0 6px; font-size: 8px; }
-.bdg-nopriv { background: rgba(218,68,83,0.1); color: #da4453; border: 1px solid rgba(218,68,83,0.15); border-radius: 10px; padding: 0 6px; font-size: 8px; }
-
-/* Welcome label */
-.welcome-label { font-size: 14px; color: alpha(@theme_fg_color, 0.4); font-weight: 400; }
-
-/* Star fav */
-.fav-star { background: transparent; border: none; border-radius: 0; padding: 1px; font-size: 13px; min-width: 0; min-height: 0; }
-.fav-star:hover { color: @theme_selected_bg_color; }
-
-/* Section labels */
-.section-label { font-size: 8px; font-weight: 700; color: alpha(@theme_fg_color, 0.45); padding: 4px 10px 2px; letter-spacing: 0.5px; }
-
-/* Open tabs */
-.tab-row { border-radius: 4px; }
-.tab-row:hover { background: alpha(@theme_fg_color, 0.05); }
-.tab-active { background: alpha(@theme_selected_bg_color, 0.1); }
-
-/* Status message */
-.status-msg { font-size: 11px; color: alpha(@theme_fg_color, 0.55); }
-
-/* Switch styling */
-switch { font-size: 0; min-width: 36px; min-height: 18px; }
-switch slider { min-width: 16px; min-height: 16px; margin: 1px; }
-
-/* Settings dialog: notebook tabs */
-notebook tab { padding: 6px 14px; font-size: 11px; font-weight: 500; }
-notebook tab:checked { border-bottom: 2px solid @theme_selected_bg_color; color: @theme_selected_bg_color; }
-
-/* Settings dialog: frame */
-dialog frame { border-radius: 6px; }
-
-/* Loading spinner */
-.loading-box { background: rgba(0,0,0,0.3); border-radius: 8px; padding: 8px; }
-.loading-spinner { min-width: 24px; min-height: 24px; color: @theme_selected_bg_color; }
+Based on the original AI Hub for Android by Silent Coder (https://github.com/SilentCoderHere/aihub)
 """
 
+import sys
+import os
+import json
+import functools
+from typing import Optional, List, Dict, Any, Set, Tuple
 
-class AIHubApp(Gtk.Application):
-    def __init__(self):
-        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
-        self.connect('activate', self.on_activate)
+# Try to import PyQt6 core modules
+QTWEBENGINE_AVAILABLE = True
 
-        self.config = {}
-        self.services_data = []
-        self.rules_cache = None
-        self.service_views = {}
-        self.service_overlays = {}
-        self.service_spinners = {}
-        self.tab_order = []
-        self.current_sid = None
-        self.categories = []
-        self.active_cat = 'all'
-        self.query = ''
+try:
+    from PyQt6.QtCore import (
+        Qt, QUrl, QSize, QPoint, QRect, QTimer, QObject, pyqtSignal,
+        pyqtSlot, QMargins, QSettings, QLocale, QTranslator, QThread,
+        QModelIndex, QEvent, QPropertyAnimation, QEasingCurve, QFile, QTimer
+    )
+    from PyQt6.QtGui import (
+        QAction, QIcon, QFont, QColor, QCursor, QKeySequence,
+        QPalette, QDesktopServices, QPainter, QLinearGradient, QPolygonF
+    )
+except ImportError as e:
+    QTWEBENGINE_AVAILABLE = False
 
-        self.win = None
-        self.svc_container = None
-        self.stack = None
-        self.search_entry = None
-        self.cat_container = None
-        self.header_update_btn = None
-        self.blocking_indicator = None
-        self._rebuild_settings_list = None
+# Import QtWidgets (excluding QShortcut, which has limited availability)
+from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout, QFrame, QLabel, QPushButton, QSpacerItem, QSizePolicy, QMessageBox, QDialog, QDialogButtonBox, QLineEdit, QToolBar, QStyle, QSlider, QStyleFactory, QStyledItemDelegate, QListWidget, QListWidgetItem, QGroupBox, QCheckBox, QComboBox, QSpinBox, QDialogButtonBox, QFontComboBox, QColorDialog, QWidgetAction, QStatusBar, QSizeGrip, QTextEdit
+# QAction is imported from PyQt6.QtGui and has built-in shortcut support
+from PyQt6.QtGui import QAction
 
-    # ── helpers ──────────────────────────────────────────────
-    def gen_id(self, n): return gen_id(n)
+# Import WebEngine widgets if available
+if QTWEBENGINE_AVAILABLE:
+    try:
+        from PyQt6.QtWebEngineWidgets import QWebEngineView, QWebEngineProfile
+    except ImportError:
+        QTWEBENGINE_AVAILABLE = False
 
-    def load_json(self, p):
-        try:
-            if os.path.exists(p):
-                with open(p) as f: return json.load(f)
-        except: return None
+# Define stub QWebEngineView if WebEngine is not available
+if not QTWEBENGINE_AVAILABLE:
+    class QWebEngineView(QWidget):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+        def load(self, *args): pass
+        def setUrl(self, *args): pass
+        def url(self): return ""
+        def setZoomFactor(self, *args): pass
+        def zoomFactor(self): return 1.0
+        def setVisible(self, *args): pass
+        def setEnabled(self, *args): pass
+        def setMinimumSize(self, *args): pass
+        def setMaximumSize(self, *args): pass
+        def sizeHint(self): return super().sizeHint()
+        def minimumSizeHint(self): return super().minimumSizeHint()
+        def setSizePolicy(self, *args): pass
+        def minimumSize(self): return super().minimumSize()
+        def maximumSize(self): return super().maximumSize()
+        def heightForWidth(self, *args): return super().heightForWidth(*args)
+        def widthForHeight(self, *args): return super().widthForHeight(*args)
 
-    def save_json(self, p, d):
-        try:
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p, 'w') as f: json.dump(d, f, indent=2)
-        except Exception as e: print(f'[Save] {p}: {e}')
-
-    # ── config ───────────────────────────────────────────────
-    def load_config(self):
-        self.config = dict(DEFAULT_CONFIG)
-        s = self.load_json(os.path.join(CFG_DIR, 'config.json'))
-        if s:
-            ru = dict(DEFAULT_CONFIG['remoteUrls'])
-            ru.update(s.get('remoteUrls', {}))
-            for k in DEFAULT_CONFIG:
-                if k in s: self.config[k] = s[k]
-            self.config['remoteUrls'] = ru
-        self.save_config()
-
-    def save_config(self):
-        self.save_json(os.path.join(CFG_DIR, 'config.json'), self.config)
-
-    # ── services ─────────────────────────────────────────────
-    def load_services(self):
-        d = self.load_json(os.path.join(DATA_DIR, 'remote_services.json'))
-        if d and isinstance(d, dict):
-            self.services_data = d.get('ai_services', [])
-            cats = set()
-            for s in self.services_data:
-                if len(s) > 2 and s[2]: cats.add(s[2])
-            self.categories = sorted(cats)
-
-    def load_rules(self):
-        if self.rules_cache: return self.rules_cache
-        d = self.load_json(os.path.join(DATA_DIR, 'remote_rules.json'))
-        if d: self.rules_cache = d
-        return d
-
-    def get_service_domains(self, sid):
-        r = self.load_rules()
-        return r.get('service_domains', {}).get(sid, []) if r else []
-
-    def is_domain_allowed(self, host, sid):
-        if not self.config.get('blockingEnabled', True): return True
-        if host in FALLBACK_DOMAINS or any(host.endswith('.' + d) for d in FALLBACK_DOMAINS): return True
-        r = self.load_rules()
-        if r:
-            a = r.get('common_auth_domains', [])
-            if host in a or any(host.endswith('.' + d) for d in a): return True
-        ds = self.get_service_domains(sid)
-        if host in ds or any(host.endswith('.' + d) for d in ds): return True
-        return False
-
-    # ── network ──────────────────────────────────────────────
-    def fetch_url(self, url):
-        req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return resp.read().decode('utf-8')
-
-    def update_remote_data(self):
-        def _run():
+# Settings manager class
+class SettingsManager:
+    """Manages application settings."""
+    
+    def __init__(self, config: Dict[str, Any]):
+        self._config = config
+        self._callbacks: List[callable] = []
+    
+    @property
+    def settings(self) -> Dict[str, Any]:
+        """Return the current settings."""
+        return self._config
+    
+    def add_callback(self, callback: callable) -> None:
+        """Add a callback for when settings change."""
+        self._callbacks.append(callback)
+    
+    def remove_callback(self, callback: callable) -> None:
+        """Remove a callback."""
+        if callback in self._callbacks:
+            self._callbacks.remove(callback)
+    
+    def update_settings(self, updates: Dict[str, Any]) -> None:
+        """Update settings with new values."""
+        self._config.update(updates)
+        # Save config
+        CONFIG_FILE = os.path.expanduser("~/.config/aihub-desktop/config.json")
+        os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+        with open(CONFIG_FILE, "w") as f:
+            json.dump(self._config, f, indent=2)
+        # Notify callbacks
+        for callback in self._callbacks:
             try:
-                os.makedirs(DATA_DIR, exist_ok=True)
-                upd = False
-                urls = self.config.get('remoteUrls', DEFAULT_CONFIG['remoteUrls'])
-                sr = self.fetch_url(urls['services'])
-                sp = os.path.join(DATA_DIR, 'remote_services.json')
-                so = open(sp).read() if os.path.exists(sp) else None
-                if sr != so:
-                    self.save_json(sp, json.loads(sr))
-                    upd = True
-                rr = self.fetch_url(urls['rules'])
-                rp = os.path.join(DATA_DIR, 'remote_rules.json')
-                ro = open(rp).read() if os.path.exists(rp) else None
-                if rr != ro:
-                    self.save_json(rp, json.loads(rr))
-                    self.rules_cache = None
-                    upd = True
-                if upd:
-                    self.config['lastUpdate'] = datetime.now(timezone.utc).isoformat()
-                    self.load_rules()
-                    self.load_services()
-                self.config['lastUpdateCheck'] = datetime.now(timezone.utc).isoformat()
-                self.save_config()
-                GLib.idle_add(self._on_update_done)
-            except Exception as e:
-                print(f'[Update] {e}')
-                GLib.idle_add(lambda: self._flash('Update failed'))
-        threading.Thread(target=_run, daemon=True).start()
+                callback(self._config)
+            except Exception:
+                pass
+    class QWebEngineView(QWidget):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+        def load(self, *args): pass
+        def setUrl(self, *args): pass
+        def url(self): return ""
+        def setZoomFactor(self, *args): pass
+        def zoomFactor(self): return 1.0
+        def title(self): return ""
+        def setTitle(self, *args): pass
+        def setZoomFactor(self, *args): pass
+        def setVisible(self, *args): pass
+        def setParent(self, *args): pass
+        def setDisabled(self, *args): pass
+        def setEnabled(self, *args): pass
+        def setMinimumSize(self, *args): pass
+        def setMaximumSize(self, *args): pass
+        def sizeHint(self): return super().sizeHint()
+        def sizePolicy(self): return super().sizePolicy()
+        def setSizePolicy(self, *args): pass
+        def minimumSizeHint(self): return super().minimumSizeHint()
+        def minimumSize(self): return super().minimumSize()
+        def maximumSize(self): return super().maximumSize()
+        def heightForWidth(self, *args): return super().heightForWidth(*args)
+        def widthForHeight(self, *args): return super().widthForHeight(*args)
+        def sizePolicy(self): return QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+    class QWebEngineProfile:
+        def __init__(self, *args, **kwargs): pass
+        def clearHttpCache(self): pass
+        def cookieStore(self): pass
 
-    def _on_update_done(self):
-        self._rebuild_list()
-        self._flash('Updated')
-        if self.current_sid: return
-        if self.config.get('loadLastOpenedAI') and self.config.get('lastActiveService'):
-            sid = self.config['lastActiveService']
-            svc = self._find(sid)
-            if svc: self.open_service(sid, svc[1], svc[0])
-        elif not self.config.get('loadLastOpenedAI'):
-            ds = self.config.get('defaultService', '')
-            if ds:
-                svc = self._find(ds)
-                if svc: self.open_service(ds, svc[1], svc[0])
+# ---------------------------------------------------------------------------
+# Application constants
+# ---------------------------------------------------------------------------
 
-    # ── services ─────────────────────────────────────────────
-    def open_service(self, sid, url, name):
-        if sid in self.service_views:
-            self._switch_to(sid)
+APP_NAME = "AI Hub"
+ORG_NAME = "AIHub"
+VERSION = "0.1.0-beta"
+
+CONFIG_FILE = os.path.expanduser("~/.config/aihub-desktop/config.json")
+DATA_DIR = os.path.expanduser("~/.config/aihub-desktop/data")
+CACHE_DIR = os.path.expanduser("~/.cache/aihub-desktop")
+
+# Default AI services configuration (matching the Android app's config data)
+DEFAULT_AI_SERVICES = [
+    {"id": "chatgpt", "name": "ChatGPT", "url": "https://chat.openai.com", "category": "popular",
+     "privacy": "Focused", "pricing": "Freemium", "accent_color": "#10a37f"},
+    {"id": "claude", "name": "Claude", "url": "https://claude.ai", "category": "popular",
+     "privacy": "Focused", "pricing": "Freemium", "accent_color": "#635bff"},
+    {"id": "gemini", "name": "Gemini", "url": "https://gemini.google.com", "category": "popular",
+     "privacy": "Friendly", "pricing": "Free", "accent_color": "#ffb800"},
+    {"id": "grok", "name": "Grok", "url": "https://grok.x.ai", "category": "popular",
+     "privacy": "Friendly", "pricing": "Free", "accent_color": "#800080"},
+    {"id": "perplexity", "name": "Perplexity", "url": "https://perplexity.ai", "category": "popular",
+     "privacy": "Focused", "pricing": "Freemium", "accent_color": "#00d8b6"},
+]
+
+# StevenBlack hosts list domains (simplified - in production, fetch from config repo)
+BLOCKED_DOMAINS = [
+    "doubleclick.net",
+    "googlesyndication.com",
+    "facebook.net",
+    "analytics.google.com",
+    "collect.twitter.com",
+    "ads.google.com",
+    "ad.doubleclick.net",
+]
+
+# ---------------------------------------------------------------------------
+# Helper functions and data classes
+# ---------------------------------------------------------------------------
+
+def load_config() -> Dict[str, Any]:
+    """Load application configuration from disk."""
+    default = {
+        "font_size": 16,
+        "font_family": "sans-serif",
+        "enable_zoom": True,
+        "third_party_cookies": True,
+        "block_ads_trackers": True,
+        "desktop_view": False,
+        "max_keep_alive": 9999,
+        "update_frequency": 3,
+        "proxy_enabled": False,
+        "proxy_type": "http",
+        "proxy_host": "",
+        "proxy_port": 8080,
+        "favorite_services": [],
+        "service_order": [],
+        "enabled_services": [s["id"] for s in DEFAULT_AI_SERVICES],
+        "default_service": DEFAULT_AI_SERVICES[0]["id"] if DEFAULT_AI_SERVICES else "",
+        "custom_js": "",
+        "custom_css": "",
+        "load_last_opened": True,
+    }
+    
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r") as f:
+                user_config = json.load(f)
+                default.update(user_config)
+        except (json.JSONDecodeError, IOError):
+            pass
+    
+    return default
+
+
+def save_config(config: Dict[str, Any]) -> None:
+    """Save application configuration to disk."""
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    with open(CONFIG_FILE, "w") as f:
+        json.dump(config, f, indent=2)
+
+
+def load_services_data() -> List[Dict[str, Any]]:
+    """Load AI services configuration."""
+    return DEFAULT_AI_SERVICES.copy()
+
+
+def get_blocked_domains() -> Set[str]:
+    """Get the set of domains to block."""
+    return set(BLOCKED_DOMAINS)
+
+
+# ---------------------------------------------------------------------------
+# Main application window
+# ---------------------------------------------------------------------------
+
+class AiHubWindow(QMainWindow):
+    """Main application window for AI Hub."""
+    
+    def __init__(self, config: Dict[str, Any], parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        
+        self._config = config
+        self._services: List[Dict[str, Any]] = load_services_data()
+        self._blocked_domains: Set[str] = get_blocked_domains()
+        self._settings_manager = SettingsManager(config)
+        
+        # Initialize WebEngine profile if available
+        if QTWEBENGINE_AVAILABLE:
+            self._profile = QWebEngineProfile(self)
+            # Set up blocking domains
+            self._profile._blocked_domains = self._blocked_domains
+        else:
+            self._profile = None
+        
+        # Set up the main window
+        self._init_ui()
+        self._init_menu()
+        self._init_toolbar()
+        self._init_tabs()
+        
+        # Load last opened service or show onboarding
+        self._load_last_service()
+    
+    def _init_ui(self) -> None:
+        """Initialize the user interface."""
+        self.setWindowTitle(f"{APP_NAME} {VERSION}")
+        self.resize(1200, 800)
+        
+        # Set style FIRST (must be before creating widgets with palette)
+        self.setStyle(QStyleFactory.create("Fusion"))
+        
+        # Set application palette for light/dark mode
+        self._setup_palette()
+    
+    def _setup_palette(self) -> None:
+        """Set up the color palette."""
+        palette = QPalette()
+        
+        # Material-inspired colors
+        palette.setColor(QPalette.ColorRole.Window, QColor('#fafafa'))
+        palette.setColor(QPalette.ColorRole.WindowText, QColor('#212121'))
+        palette.setColor(QPalette.ColorRole.Base, QColor('#ffffff'))
+        palette.setColor(QPalette.ColorRole.AlternateBase, QColor('#ffffff'))
+        palette.setColor(QPalette.ColorRole.ToolTipBase, QColor('#212121'))
+        palette.setColor(QPalette.ColorRole.ToolTipText, QColor('#fffff0'))
+        palette.setColor(QPalette.ColorRole.Text, QColor('#212121'))
+        palette.setColor(QPalette.ColorRole.Button, QColor('#fafafa'))
+        palette.setColor(QPalette.ColorRole.ButtonText, QColor('#212121'))
+        palette.setColor(QPalette.ColorRole.BrightText, QColor('#f00'))
+        palette.setColor(QPalette.ColorRole.Highlight, QColor('#10a37f'))
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor('#ffffff'))
+        
+        self.setPalette(palette)
+    
+    def _init_menu(self) -> None:
+        """Initialize the menu bar."""
+        menubar = self.menuBar()
+        
+        # File menu
+        file_menu = menubar.addMenu("File")
+        
+        clear_cache_action = QAction("Clear Cache", self)
+        clear_cache_action.setShortcut("Ctrl+L")
+        clear_cache_action.triggered.connect(self._clear_cache)
+        file_menu.addAction(clear_cache_action)
+        
+        clear_all_data_action = QAction("Clear All Data", self)
+        clear_all_data_action.triggered.connect(self._clear_all_data)
+        file_menu.addAction(clear_all_data_action)
+        
+        # Settings menu
+        settings_menu = menubar.addMenu("Settings")
+        
+        settings_action = QAction("Settings...", self)
+        settings_action.setShortcut("Ctrl,")
+        settings_action.triggered.connect(self._open_settings)
+        settings_menu.addAction(settings_action)
+        
+        # Help menu
+        help_menu = menubar.addMenu("Help")
+        
+        about_action = QAction("About AI Hub", self)
+        about_action.triggered.connect(self._show_about)
+        help_menu.addAction(about_action)
+        
+        # Onboarding first time
+        self._first_run = not os.path.exists(CONFIG_FILE) or not self._config.get("initialized", False)
+    
+    def _init_toolbar(self) -> None:
+        """Initialize the toolbar."""
+        self._toolbar = QToolBar("Main Toolbar")
+        self._toolbar.setIconSize(QSize(24, 24))
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self._toolbar)
+        
+        # Back action
+        back_action = QAction("← Back", self)
+        back_action.setShortcut(QKeySequence(Qt.Key.Key_Left))
+        back_action.triggered.connect(self._go_back)
+        self._toolbar.addAction(back_action)
+        
+        # Forward action
+        forward_action = QAction("→ Forward", self)
+        forward_action.setShortcut(QKeySequence(Qt.Key.Key_Right))
+        forward_action.triggered.connect(self._go_forward)
+        self._toolbar.addAction(forward_action)
+        
+        # Reload action
+        reload_action = QAction("Reload", self)
+        reload_action.setShortcut(QKeySequence(Qt.Key.Key_F5))
+        reload_action.triggered.connect(self._reload_current)
+        self._toolbar.addAction(reload_action)
+        
+        # Address bar
+        self._address_bar = QLineEdit()
+        self._address_bar.returnPressed.connect(self._navigate_to_address)
+        self._toolbar.addWidget(self._address_bar)
+        
+        # Home action
+        home_action = QAction("Home", self)
+        home_action.triggered.connect(self._go_home)
+        self._toolbar.addAction(home_action)
+        
+        # Settings toggle (compact)
+        settings_toggle = QAction("⋮", self)
+        settings_toggle.triggered.connect(self._open_settings)
+        self._toolbar.addAction(settings_toggle)
+    
+    def _init_tabs(self) -> None:
+        """Initialize the tab widget."""
+        self._tab_widget = QTabWidget()
+        self._tab_widget.setDocumentMode(True)
+        self._tab_widget.setTabsClosable(True)
+        self._tab_widget.tabCloseRequested.connect(self._on_tab_close_requested)
+        self._tab_widget.currentChanged.connect(self._on_tab_changed)
+        
+        # Tab bar middle-click to close (using custom signal handling)
+        self._tab_widget.setMovable(True)
+        
+        self.setCentralWidget(self._tab_widget)
+        
+        # Connect tab link press
+    
+    def _create_service_tab(self, service: Dict[str, Any], index: int = -1) -> QWebEngineView:
+        """Create a new tab for an AI service."""
+        if QTWEBENGINE_AVAILABLE:
+            view = QWebEngineView()
+            
+            # Connect signals
+            view.loadProgress.connect(self._on_service_load_progress)
+            view.loadFinished.connect(functools.partial(self._on_service_load_finished, service))
+            
+            # Load the service URL
+            url = service.get("url", "https://aihub.foss")
+            view.load(QUrl(url))
+            
+            # Set tooltip with URL
+            view.setToolTip(service.get("url", ""))
+            
+            # Set window title hint
+            view.setWindowTitle(service["name"])
+            
+            return view
+        else:
+            # Fallback widget when WebEngine is not available
+            widget = QWidget()
+            layout = QVBoxLayout(widget)
+            label = QLabel(f"{service['name']}\n\nURL: {service.get('url', 'N/A')}\n\n"
+                          "Qt WebEngine is not available in this environment.\n"
+                          "See README for installation requirements.")
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            layout.addWidget(label)
+            return widget  # type: ignore
+    
+    # -------------------------------------------------------------------
+    # Event handlers
+    # -------------------------------------------------------------------
+    
+    def _on_service_load_progress(self, progress: int) -> None:
+        """Handle load progress changes."""
+        pass  # Could update URL bar, etc.
+    
+    def _on_service_load_finished(self, service: Dict[str, Any], success: bool) -> None:
+        """Handle page load finished."""
+        url = str(service.get("url", ""))
+        if success:
+            # Update address bar
+            pass
+        else:
+            # Show error
+            pass
+    
+    def _on_js_alert(self, message: str) -> None:
+        """Handle JavaScript alert."""
+        QMessageBox.information(self, "AI Hub", message)
+    
+    def _on_js_confirm(self, service: Dict[str, Any], message: str, default: bool) -> bool:
+        """Handle JavaScript confirm."""
+        reply = QMessageBox.question(
+            self, "AI Hub", message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No if default else QMessageBox.StandardButton.Yes
+        )
+        return reply == QMessageBox.StandardButton.Yes
+    
+    def _on_js_prompt(self, service: Dict[str, Any], message: str, default: str) -> str:
+        """Handle JavaScript prompt."""
+        text, ok = QInputDialog.getText(self, "AI Hub", message, QLineEdit.EchoMode.Normal, default)
+        if ok and text:
+            return text
+        return default
+    
+    def _on_js_before_unload(self, service: Dict[str, Any], message: str) -> None:
+        """Handle before unload."""
+        pass
+    
+    # -------------------------------------------------------------------
+    # Navigation handlers
+    # -------------------------------------------------------------------
+    
+    def _go_back(self) -> None:
+        """Go back in the current tab."""
+        current_widget = self._tab_widget.currentWidget()
+        if QTWEBENGINE_AVAILABLE and hasattr(current_widget, 'can_go_back') and current_widget.can_go_back():
+            current_widget.go_back()
+        else:
+            QApplication.quit()
+    
+    def _go_forward(self) -> None:
+        """Go forward in the current tab."""
+        current_widget = self._tab_widget.currentWidget()
+        if QTWEBENGINE_AVAILABLE and hasattr(current_widget, 'can_go_forward') and current_widget.can_go_forward():
+            current_widget.go_forward()
+    
+    def _reload_current(self) -> None:
+        """Reload the current page."""
+        current_widget = self._tab_widget.currentWidget()
+        if QTWEBENGINE_AVAILABLE and hasattr(current_widget, 'reload'):
+            current_widget.reload()
+    
+    def _navigate_to_address(self) -> None:
+        """Navigate to the address bar entry."""
+        text = self._address_bar.text().strip()
+        if not text:
             return
-        lim = self.config.get('maxActiveServices', 9)
-        if len(self.service_views) >= lim:
-            return
-        wv = WebKit2.WebView.new()
-        ctx = wv.get_context()
-        ctx.set_preferred_languages(['en-US', 'en'])
-        s = wv.get_settings()
-        s.set_enable_javascript(True)
-        s.set_allow_modal_dialogs(True)
-        s.set_javascript_can_open_windows_automatically(True)
-        s.set_enable_webaudio(True)
-        s.set_enable_webgl(True)
-        s.set_enable_media_stream(True)
-        s.set_enable_mediasource(True)
-        s.set_enable_encrypted_media(True)
-        s.set_enable_page_cache(True)
-        s.set_enable_media(True)
-        s.set_enable_plugins(True)
-        s.set_enable_webrtc(True)
-        s.set_enable_accelerated_2d_canvas(True)
-        s.set_enable_site_specific_quirks(True)
-        s.set_enable_frame_flattening(True)
-        s.set_media_playback_requires_user_gesture(False)
-        s.set_user_agent(USER_AGENT)
-        if not self.config.get('thirdPartyCookies', True): s.set_enable_private_browsing(True)
-        self._apply_proxy()
-        wv.connect('decide-policy', lambda w, d, t, i=sid: self._on_policy(w, d, t, i))
-        wv.connect('load-changed', lambda w, e, i=sid: self._on_load(w, e, i))
-        wv.connect('load-failed', lambda w, e, u, d, i=sid: self._hide_spinner(i))
-        overlay = Gtk.Overlay()
-        overlay.add(wv)
-        sp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        sp_box.set_halign(Gtk.Align.CENTER)
-        sp_box.set_valign(Gtk.Align.CENTER)
-        sp_box.set_margin_bottom(40)
-        sp_box.get_style_context().add_class('loading-box')
-        sp = Gtk.Spinner()
-        sp.set_size_request(24, 24)
-        sp.get_style_context().add_class('loading-spinner')
-        sp_box.pack_start(sp, False, False, 0)
-        overlay.add_overlay(sp_box)
-        overlay.show_all()
-        sp_box.hide()
-        self.service_views[sid] = wv
-        self.service_overlays[sid] = overlay
-        self.service_spinners[sid] = sp_box
-        z = self.config.get('zoomLevels', {}).get(sid, 1.0)
-        if z != 1.0: wv.set_zoom_level(z)
-        wv.load_uri(url)
-        self.tab_order.append(sid)
-        self.stack.add_named(overlay, sid)
-        self._switch_to(sid)
-
-    def close_service(self, sid):
-        if sid in self.service_views:
-            wv = self.service_views.pop(sid)
-            z = wv.get_zoom_level()
-            self.config.setdefault('zoomLevels', {})[sid] = z
-            self.save_config()
-            overlay = self.service_overlays.pop(sid, None)
-            self.service_spinners.pop(sid, None)
-            self.stack.remove(overlay or wv)
-            wv.destroy()
-            if sid in self.tab_order: self.tab_order.remove(sid)
-            if self.current_sid == sid:
-                if self.tab_order:
-                    self._switch_to(self.tab_order[-1])
-                else: self.current_sid = None; self._show_welcome()
-            self._rebuild_list()
-
-    def _switch_to(self, sid):
-        if sid in self.service_views:
-            self.current_sid = sid
-            self.stack.set_visible_child(self.service_overlays.get(sid, self.service_views[sid]))
-            self.config['lastActiveService'] = sid
-            self.save_config()
-            self._rebuild_list()
-
-    def _show_welcome(self):
-        e = self.stack.get_child_by_name('_welcome')
-        if not e:
-            l = Gtk.Label(label='Select a service\nfrom the sidebar')
-            l.get_style_context().add_class('welcome-label')
-            l.set_name('_welcome')
-            l.set_justify(Gtk.Justification.CENTER)
-            self.stack.add_named(l, '_welcome')
-        self.stack.set_visible_child_name('_welcome')
-
-    def _on_policy(self, wv, d, t, sid):
-        if t in (WebKit2.PolicyDecisionType.NAVIGATION_ACTION, WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION):
-            uri = d.get_request().get_uri()
-            try:
-                p = urlparse(uri)
-                if p.hostname:
-                    if self.config.get('openExternalLinks', False) and not self.is_domain_allowed(p.hostname, sid):
-                        self._open_url(uri)
-                        d.ignore()
-                        return True
-                    if not self.is_domain_allowed(p.hostname, sid):
-                        d.ignore()
-                        return True
-            except: pass
-        d.use(); return False
-
-    def _hide_spinner(self, sid):
-        sp_box = self.service_spinners.get(sid)
-        if sp_box:
-            for c in sp_box.get_children():
-                if isinstance(c, Gtk.Spinner): c.stop()
-            sp_box.hide()
-
-    def _on_load(self, wv, ev, sid):
-        if ev == WebKit2.LoadEvent.STARTED:
-            sp_box = self.service_spinners.get(sid)
-            if sp_box:
-                sp_box.show_all()
-                for c in sp_box.get_children():
-                    if isinstance(c, Gtk.Spinner): c.start()
-        elif ev == WebKit2.LoadEvent.FINISHED:
-            self._hide_spinner(sid)
-            css = self.config.get('customCss', '')
-            jsc = self.config.get('customJs', '')
-            if css:
-                esc = css.replace('\\', '\\\\').replace('`', '\\`').replace('${', '\\${')
-                self._run_js(wv, '(function(){var s=document.createElement("style");s.id="aihub-css";var e=document.getElementById("aihub-css");if(e)e.remove();s.textContent=`' + esc + '`;document.head.appendChild(s);})()')
-            if jsc: self._run_js(wv, jsc)
-
-    def _run_js(self, wv, j):
-        try: wv.evaluate_javascript(j, -1, None, None, None, None, None)
-        except (AttributeError, TypeError): wv.run_javascript(j, None, lambda w, r, d: None, None)
-
-    # ── sidebar list ─────────────────────────────────────────
-    def _rebuild_list(self):
-        if not self.svc_container: return
-        for c in self.svc_container.get_children(): self.svc_container.remove(c)
-
-        q = self.search_entry.get_text().strip().lower() if self.search_entry else ''
-        eids = set(self.config.get('enabledServices', []))
-        svcs = [s for s in self.services_data if self.gen_id(s[0]) in eids]
-        if q:
-            svcs = [s for s in svcs if s[0] and q in s[0].lower()]
-        if self.active_cat != 'all':
-            svcs = [s for s in svcs if len(s) > 2 and s[2] and s[2].lower() == self.active_cat]
-
-        favs = set(self.config.get('favoriteServices', []))
-        order = self.config.get('serviceOrder', [])
-
-        def sort_key(s):
-            sid = self.gen_id(s[0])
-            return order.index(sid) if sid in order else 999
-
-        if not svcs:
-            l = Gtk.Label(label='No services found', xalign=0)
-            l.set_margin_start(12)
-            l.set_margin_top(12)
-            l.get_style_context().add_class('section-label')
-            self.svc_container.pack_start(l, False, False, 0)
-            self.svc_container.show_all()
-            return
-
-        flist = [s for s in svcs if self.gen_id(s[0]) in favs]
-        nlist = [s for s in svcs if self.gen_id(s[0]) not in favs]
-        flist.sort(key=sort_key)
-        nlist.sort(key=sort_key)
-
-        def make_row(svc):
-            name, url = svc[0], svc[1]
-            typ = svc[2] if len(svc) > 2 else ''
-            priv = svc[3] if len(svc) > 3 else ''
-            color = sanitize_color(svc[4] if len(svc) > 4 else '')
-            sid = self.gen_id(name)
-            is_open = sid in self.service_views
-            is_active = sid == self.current_sid
-            is_fav = sid in favs
-
-            row = Gtk.ListBoxRow()
-            row.get_style_context().add_class('svc-row')
-            if is_active: row.get_style_context().add_class('svc-active')
-            elif is_open: row.get_style_context().add_class('svc-open')
-
-            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            hb.set_margin_start(8); hb.set_margin_end(4)
-            hb.set_margin_top(4); hb.set_margin_bottom(4)
-
-            dot = Gtk.DrawingArea()
-            dot.set_size_request(7, 7)
-            dot.set_valign(Gtk.Align.CENTER)
-            cr = color
-            dot.connect('draw', lambda w, c: c.set_source_rgba(cr.red, cr.green, cr.blue, 1) or c.arc(3.5, 3.5, 3.5, 0, 6.283) or c.fill())
-            hb.pack_start(dot, False, False, 0)
-
-            nl = Gtk.Label(xalign=0)
-            nl.set_markup(f'<b>{name}</b>')
-            nl.set_use_markup(True)
-            nl.set_ellipsize(Pango.EllipsizeMode.END)
-            nl.set_max_width_chars(14)
-            hb.pack_start(nl, True, True, 0)
-
-            fav_b = Gtk.Button(label='\u2605' if is_fav else '\u2606')
-            fav_b.get_style_context().add_class('fav-star')
-            fav_b.connect('clicked', lambda b, i=sid: self._toggle_fav(i))
-            hb.pack_start(fav_b, False, False, 0)
-
-            if is_open:
-                cl_b = Gtk.Button(label='\u2715')
-                cl_b.get_style_context().add_class('fav-star')
-                cl_b.connect('clicked', lambda b, i=sid: self.close_service(i))
-                hb.pack_start(cl_b, False, False, 0)
-
-            eb = Gtk.EventBox()
-            eb.add(hb)
-            eb.connect('button-press-event', lambda w, e, i=sid, u=url, n=name: self._on_svc_click(w, e, i, u, n) or True)
-            row.add(eb)
-            return row
-
-        sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        if flist:
-            l = Gtk.Label(label='FAVORITES', xalign=0)
-            l.get_style_context().add_class('section-label')
-            sec.pack_start(l, False, False, 0)
-            for s in flist: sec.pack_start(make_row(s), False, False, 0)
-        if nlist:
-            if flist:
-                sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
-                sec.pack_start(sep, False, False, 4)
-            l2 = Gtk.Label(label='ALL SERVICES', xalign=0)
-            l2.get_style_context().add_class('section-label')
-            sec.pack_start(l2, False, False, 0)
-            for s in nlist: sec.pack_start(make_row(s), False, False, 0)
-
-        self.svc_container.add(sec)
-        self.svc_container.show_all()
-
-    def _rebuild_cats(self):
-        if not self.cat_container: return
-        for c in self.cat_container.get_children(): self.cat_container.remove(c)
-
-        def on_cat(b, cat):
-            self.active_cat = cat
-            for ch in self.cat_container.get_children():
-                ch.set_active(ch == b)
-            self._rebuild_list()
-
-        all_b = Gtk.ToggleButton(label='All')
-        all_b.get_style_context().add_class('cat-chip')
-        all_b.set_active(True)
-        all_b.set_relief(Gtk.ReliefStyle.NONE)
-        all_b.connect('toggled', lambda b: on_cat(b, 'all'))
-        self.cat_container.add(all_b)
-
-        for cat in self.categories[:8]:
-            b = Gtk.ToggleButton(label=cat)
-            b.get_style_context().add_class('cat-chip')
-            b.set_relief(Gtk.ReliefStyle.NONE)
-            b.connect('toggled', lambda b, c=cat.lower(): on_cat(b, c) if b.get_active() else None)
-            self.cat_container.add(b)
-
-        self.cat_container.show_all()
-
-    def _on_svc_click(self, w, ev, sid, url, name):
-        if ev.button == 1: self.open_service(sid, url, name)
-        return True
-
-    def _toggle_fav(self, sid):
-        f = list(self.config.get('favoriteServices', []))
-        if sid in f: f.remove(sid)
-        else: f.append(sid)
-        self.config['favoriteServices'] = f
-        self.save_config()
-        self._rebuild_list()
-
-    def _find(self, sid):
-        for s in self.services_data:
-            if self.gen_id(s[0]) == sid: return s
-        return None
-
-    def _zoom(self, delta):
-        sid = self.current_sid
-        if sid and sid in self.service_views:
-            wv = self.service_views[sid]
-            if delta == 0:
-                wv.set_zoom_level(1.0)
-                self.config.setdefault('zoomLevels', {})[sid] = 1.0
-                self._flash('Zoom 100%')
+        
+        url_text = text
+        if not url_text.startswith(("http://", "https://")):
+            url_text = "https://" + url_text
+        
+        current_widget = self._tab_widget.currentWidget()
+        if QTWEBENGINE_AVAILABLE and hasattr(current_widget, 'load'):
+            current_widget.load(QUrl(url_text))
+    
+    def _go_home(self) -> None:
+        """Go to the home page."""
+        services = load_services_data()
+        if services:
+            current_widget = self._tab_widget.currentWidget()
+            if QTWEBENGINE_AVAILABLE and hasattr(current_widget, 'load'):
+                current_widget.load(QUrl(services[0].get("url", "https://aihub.foss")))
+    
+    def _on_tab_changed(self, index: int) -> None:
+        """Handle tab change."""
+        widget = self._tab_widget.widget(index)
+        if QTWEBENGINE_AVAILABLE and hasattr(widget, '_title'):
+            url = str(widget.url()) if hasattr(widget, 'url') else ""
+            self._address_bar.setText(url)
+            
+            # Update window title
+            title = widget._title or APP_NAME
+            self.setWindowTitle(f"{title} - {APP_NAME}")
+        else:
+            self._address_bar.setText("")
+            self.setWindowTitle(f"{APP_NAME} {VERSION}")
+    
+    def _on_tab_close_requested(self, index: int) -> None:
+        """Handle tab close request."""
+        widget = self._tab_widget.widget(index)
+        # Don't close the last tab
+        if self._tab_widget.count() > 1:
+            self._tab_widget.removeTab(index)
+            widget.deleteLater() if QTWEBENGINE_AVAILABLE and hasattr(widget, 'deleteLater') else None
+        else:
+            # Instead of closing, reload or show new service
+            if QTWEBENGINE_AVAILABLE and hasattr(widget, 'reload'):
+                widget.reload()
+    
+    def _on_tab_bar_clicked(self, index: int) -> None:
+        """Handle tab bar click (middle click to close, etc.)."""
+        pass
+    
+    # -------------------------------------------------------------------
+    # Settings and utilities
+    # -------------------------------------------------------------------
+    
+    def _clear_cache(self) -> None:
+        """Clear the web cache."""
+        if QTWEBENGINE_AVAILABLE and self._profile:
+            self._profile.clearHttpCache()
+            QMessageBox.information(self, "Cache Cleared", "Web cache has been cleared.")
+        else:
+            QMessageBox.information(self, "Cache Cleared", "Cache clearing not available.")
+    
+    def _clear_all_data(self) -> None:
+        """Clear all user data (cache, cookies, local storage)."""
+        if QTWEBENGINE_AVAILABLE and self._profile:
+            self._profile.clearHttpCache()
+            # Clear cookies
+            if hasattr(self._profile, 'cookieStore'):
+                self._profile.cookieStore().deleteAllCookies()
+            QMessageBox.information(self, "Data Cleared", "All browsing data has been cleared.")
+        else:
+            QMessageBox.information(self, "Data Cleared", "Data clearing not available.")
+    
+    def _open_settings(self) -> None:
+        """Open the settings dialog."""
+        dialog = AiHubWindow.SettingsDialog(self._config, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._config = dialog.get_config()
+            save_config(self._config)
+            # Apply new settings to all tabs
+            self._apply_settings_to_all_tabs()
+    
+    def _apply_settings_to_all_tabs(self) -> None:
+        """Apply current settings to all open tabs."""
+        for i in range(self._tab_widget.count()):
+            widget = self._tab_widget.widget(i)
+            if QTWEBENGINE_AVAILABLE and hasattr(widget, 'setZoomFactor'):
+                self._apply_service_settings(widget, {"id": "current"})
+    
+    def _show_about(self) -> None:
+        """Show the about dialog."""
+        QMessageBox.about(
+            self, f"About {APP_NAME}",
+            f"<h2>{APP_NAME} {VERSION}</h2>"
+            f"<p>A lightweight, privacy-focused native Linux desktop application "
+            f"that brings AI assistants together in a single tabbed interface.</p>"
+            f"<p>Built with PyQt6 and QtWebEngine</p>"
+            f"<p>Based on the Android AI Hub app by Silent Coder</p>"
+        )
+    
+    def _load_last_service(self) -> None:
+        """Load the last opened service or show onboarding."""
+        # Check if this is first run
+        if self._first_run or not self._config.get("initialized", False):
+            self._show_onboarding()
+        else:
+            # Try to restore last opened service
+            last_service = self._config.get("last_service_id", "")
+            services = {s["id"]: s for s in self._services}
+            
+            if last_service and last_service in services:
+                self._open_service(last_service)
+            elif self._services:
+                self._open_service(self._services[0]["id"])
             else:
-                z = wv.get_zoom_level()
-                nz = max(0.3, min(5.0, z + delta))
-                wv.set_zoom_level(nz)
-                self.config.setdefault('zoomLevels', {})[sid] = nz
-                self._flash(f'Zoom {int(round(nz * 100))}%')
-            self.save_config()
-
-    def _clear_page_data(self):
-        if not (self.current_sid and self.current_sid in self.service_views): return
-        d = Gtk.MessageDialog(parent=self.win, flags=Gtk.DialogFlags.MODAL,
-                              type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.OK_CANCEL,
-                              text='Clear cached data for this page?')
-        d.format_secondary_text('All cached data (images, scripts, API responses) will be removed.')
-        r = d.run(); d.destroy()
-        if r != Gtk.ResponseType.OK: return
-        self.service_views[self.current_sid].get_context().clear_cache()
-        self.service_views[self.current_sid].reload()
-        self._flash('Data cleared')
-
-    def _reload_page(self):
-        if self.current_sid and self.current_sid in self.service_views:
-            self.service_views[self.current_sid].reload()
-            self._flash('Reloading...')
-
-    def _open_in_browser(self):
-        if self.current_sid:
-            svc = self._find(self.current_sid)
-            if svc: self._open_url(svc[1])
-
-    def _open_url(self, url):
-        import subprocess
-        if url.startswith(('http://', 'https://')):
-            subprocess.Popen(['xdg-open', url])
-
-    def _flash(self, msg):
-        self.status_label.set_text(msg)
-        GLib.timeout_add_seconds(2, lambda: self.status_label.set_text('') or True)
-
-    def _apply_proxy(self):
-        import os as _os
-        if not self.config.get('proxyEnabled', False):
-            for k in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
-                      'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'):
-                _os.environ.pop(k, None)
-                for dk in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'):
-                    _os.environ.pop(dk, None)
+                self._show_onboarding()
+    
+    def _show_onboarding(self) -> None:
+        """Show the onboarding/welcome screen."""
+        # Create a welcome tab with featured services
+        if self._tab_widget.count() == 1:
+            # Check if there's only a placeholder/welcome tab
+            widget = self._tab_widget.widget(0)
+            if not (QTWEBENGINE_AVAILABLE and hasattr(widget, 'load')):
+                # Remove placeholder and add actual services
+                self._tab_widget.removeTab(0)
+        
+        # Add some featured services as onboarding
+        for i, service in enumerate(self._services[:3]):
+            view = self._create_service_tab(service)
+            idx = self._tab_widget.addTab(view, service["name"])
+            # Set tooltip with URL
+            if QTWEBENGINE_AVAILABLE and hasattr(view, 'setToolTip'):
+                view.setToolTip(service.get("url", ""))
+        
+        # Mark as initialized
+        self._config["initialized"] = True
+        save_config(self._config)
+    
+    def _open_service(self, service_id: str) -> None:
+        """Open a specific service."""
+        service = next((s for s in self._services if s["id"] == service_id), None)
+        if not service:
             return
-        if self.config.get('useSystemProxy', False):
-            try:
-                import subprocess
-                r = subprocess.run(['gsettings', 'get', 'org.gnome.system.proxy', 'mode'],
-                                   capture_output=True, text=True, timeout=2)
-                mode = r.stdout.strip().strip("'")
-                if mode == 'manual':
-                    host_r = subprocess.run(['gsettings', 'get', 'org.gnome.system.proxy.http', 'host'],
-                                            capture_output=True, text=True, timeout=2)
-                    port_r = subprocess.run(['gsettings', 'get', 'org.gnome.system.proxy.http', 'port'],
-                                            capture_output=True, text=True, timeout=2)
-                    host = host_r.stdout.strip().strip("'")
-                    port = port_r.stdout.strip().strip("'")
-                    if host and port:
-                        _os.environ['http_proxy'] = f'http://{host}:{port}'
-                        _os.environ['https_proxy'] = f'http://{host}:{port}'
-                elif mode == 'none':
-                    for k in ('http_proxy', 'https_proxy'): _os.environ.pop(k, None)
-            except: pass
-        else:
-            ptype = self.config.get('proxyType', 'http')
-            host = self.config.get('proxyHost', '')
-            port = self.config.get('proxyPort', '')
-            if host and port:
-                url = f'{ptype}://{host}:{port}'
-                _os.environ['http_proxy'] = url
-                _os.environ['https_proxy'] = url
-                if ptype == 'socks5':
-                    _os.environ['all_proxy'] = url
-
-    # ── main window ──────────────────────────────────────────
-    def on_activate(self, app):
-        self.load_config(); self.load_services(); self.load_rules()
-
-        self.win = Gtk.ApplicationWindow(application=app)
-        self.win.set_title('AI Hub for Linux')
-        self.win.set_default_size(1100, 750)
-        self.win.set_position(Gtk.WindowPosition.CENTER)
-
-        css = Gtk.CssProvider()
-        css.load_from_data(CSS.encode('utf-8'))
-        Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-
-        self.win.set_title('AI Hub for Linux')
-
-        # ── toolbar below system titlebar ──
-        tb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        tb.set_margin_start(4); tb.set_margin_end(4)
-        tb.set_margin_top(2); tb.set_margin_bottom(1)
-
-        self.blocking_indicator = Gtk.Label()
-        self.blocking_indicator.set_markup('<span color="#27ae60" size="large">\u25cf</span>')
-        tb.pack_start(self.blocking_indicator, False, False, 0)
-
-        self.status_label = Gtk.Label(label='')
-        self.status_label.set_margin_start(4)
-        self.status_label.get_style_context().add_class('status-msg')
-        tb.pack_start(self.status_label, False, False, 0)
-
-        def _tbtn(lbl, tip, cb):
-            b = Gtk.Button(label=lbl); b.set_tooltip_text(tip); b.set_relief(Gtk.ReliefStyle.NONE); b.connect('clicked', lambda b: cb()); b.get_style_context().add_class('tb-btn'); return b
-
-        tb.pack_start(_tbtn('\u2630', 'Toggle sidebar', self._toggle_sidebar), False, False, 0)
-        self.header_update_btn = _tbtn('\u21bb', 'Update', self._on_update_click)
-        tb.pack_start(self.header_update_btn, False, False, 0)
-
-        tb.pack_start(Gtk.Label(), True, True, 0)  # spacer
-
-        for l, t, c in [('\u2212', 'Zoom out', lambda: self._zoom(-0.15)), ('\u25E6', 'Reset', lambda: self._zoom(0)), ('+', 'Zoom in', lambda: self._zoom(0.15))]:
-            tb.pack_end(_tbtn(l, t, c), False, False, 0)
-        tb.pack_end(_tbtn('\u21bb', 'Reload', self._reload_page), False, False, 0)
-        tb.pack_end(_tbtn('\u2197', 'Open in system browser', self._open_in_browser), False, False, 0)
-        clr_btn = Gtk.Button()
-        clr_btn.set_relief(Gtk.ReliefStyle.NONE)
-        clr_btn.set_tooltip_text('Clear cached data for this page')
-        clr_btn.get_style_context().add_class('tb-btn')
-        clr_btn.get_style_context().add_class('tb-icon-btn')
-        clr_img = Gtk.Image.new_from_icon_name('edit-delete-symbolic', Gtk.IconSize.MENU)
-        clr_img.set_pixel_size(14)
-        clr_btn.add(clr_img)
-        clr_btn.connect('clicked', lambda b: self._clear_page_data())
-        tb.pack_end(clr_btn, False, False, 0)
-
-        # ── main layout ──
-        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        vbox.pack_start(tb, False, False, 0)
-
-        self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
-        paned = self.paned
-        vbox.pack_start(paned, True, True, 0)
-        self.win.add(vbox)
-
-        # --- sidebar ---
-        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        sidebar.get_style_context().add_class('sidebar-panel')
-        sidebar.set_size_request(220, -1)
-
-        self.search_entry = Gtk.SearchEntry()
-        self.search_entry.set_placeholder_text('Search services...')
-        self.search_entry.set_margin_top(6)
-        self.search_entry.set_margin_bottom(4)
-        self.search_entry.set_margin_start(6)
-        self.search_entry.set_margin_end(6)
-        self.search_entry.get_style_context().add_class('search-entry')
-        self.search_entry.connect('search-changed', lambda e: self._rebuild_list())
-        sidebar.pack_start(self.search_entry, False, False, 0)
-
-        self.cat_container = Gtk.FlowBox()
-        self.cat_container.set_max_children_per_line(4)
-        self.cat_container.set_min_children_per_line(2)
-        self.cat_container.set_selection_mode(Gtk.SelectionMode.NONE)
-        self.cat_container.set_margin_start(6)
-        self.cat_container.set_margin_end(6)
-        self.cat_container.set_margin_top(2)
-        self.cat_container.set_margin_bottom(4)
-        self.cat_container.set_row_spacing(3)
-        self.cat_container.set_column_spacing(3)
-        sidebar.pack_start(self.cat_container, False, False, 0)
-
-        scrolled = Gtk.ScrolledWindow()
-        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scrolled.set_min_content_height(200)
-        self.svc_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        scrolled.add(self.svc_container)
-        sidebar.pack_start(scrolled, True, True, 0)
-
-        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
-        sidebar.pack_start(sep, False, False, 0)
-
-        # Settings button at bottom
-        sbtn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        sbtn_box.set_margin_start(6); sbtn_box.set_margin_end(6)
-        sbtn_box.set_margin_top(4); sbtn_box.set_margin_bottom(6)
-        sbtn = Gtk.Button(label='\u2699 Settings')
-        sbtn.set_size_request(-1, 30)
-        sbtn.connect('clicked', lambda b: self._show_settings())
-        sbtn_box.pack_start(sbtn, True, True, 0)
-        sidebar.pack_start(sbtn_box, False, False, 0)
-
-        paned.pack1(sidebar, False, False)
-
-        # --- service stack ---
-        self.stack = Gtk.Stack()
-        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        self._show_welcome()
-        paned.pack2(self.stack, True, False)
-
-        self.win.show_all()
-
-        self._rebuild_cats()
-        self._rebuild_list()
-
-        if self.config.get('loadLastOpenedAI') and self.config.get('lastActiveService'):
-            sid = self.config['lastActiveService']
-            svc = self._find(sid)
-            if svc: self.open_service(sid, svc[1], svc[0])
-        elif not self.config.get('loadLastOpenedAI'):
-            ds = self.config.get('defaultService', '')
-            if ds:
-                svc = self._find(ds)
-                if svc: self.open_service(ds, svc[1], svc[0])
-
-        GLib.timeout_add_seconds(3, lambda: self.update_remote_data() or False)
-
-    def _toggle_sidebar(self):
-        sidebar = self.paned.get_child1()
-        if sidebar.get_visible():
-            sidebar.hide()
-        else:
-            sidebar.show()
-
-    def _on_update_click(self):
-        self._flash('Updating...')
-        self.update_remote_data()
-
-    def _cache_dialog(self, parent, btn):
-        d = Gtk.MessageDialog(parent=parent, flags=Gtk.DialogFlags.MODAL,
-                              type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.OK_CANCEL,
-                              text='Clear all cached data?')
-        d.format_secondary_text('This will clear the cache for all services.')
-        r = d.run(); d.destroy()
-        if r != Gtk.ResponseType.OK: return
-        for wv in self.service_views.values():
-            wv.get_context().clear_cache()
-            wv.reload()
-        btn.set_label('\u2713 Cache cleared')
-
-    def _clear_all_dialog(self, parent, btn):
-        d = Gtk.MessageDialog(parent=parent, flags=Gtk.DialogFlags.MODAL,
-                              type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.OK_CANCEL,
-                              text='Delete all data?')
-        d.format_secondary_text('All cached data, service data, and local files will be removed.')
-        r = d.run(); d.destroy()
-        if r != Gtk.ResponseType.OK: return
-        import shutil
-        if os.path.exists(DATA_DIR): shutil.rmtree(DATA_DIR)
-        btn.set_label('\u2713 All data cleared')
-
-    # ── settings dialog ──────────────────────────────────────
-    def _show_settings(self):
-        d = Gtk.Dialog(title='Settings', parent=self.win, flags=0)
-        d.add_buttons('Cancel', Gtk.ResponseType.CANCEL, 'Save', Gtk.ResponseType.OK)
-        d.set_default_size(540, 620)
-
-        nb = Gtk.Notebook()
-        d.get_content_area().pack_start(nb, True, True, 0)
-
-        # ── General ──
-        g = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        g.set_margin_start(12); g.set_margin_end(12); g.set_margin_top(12)
-
-        chk_load = Gtk.CheckButton(label='Load last opened AI on startup', active=self.config.get('loadLastOpenedAI', True))
-        g.pack_start(chk_load, False, False, 0)
-
-        hd = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        hd.pack_start(Gtk.Label(label='Default service:'), False, False, 0)
-        cd = Gtk.ComboBoxText()
-        cd.append('', 'None (start on welcome)')
-        for s in self.services_data:
-            sid = self.gen_id(s[0])
-            if sid in self.config.get('enabledServices', []): cd.append(sid, s[0])
-        cd.set_active_id(self.config.get('defaultService', ''))
-        cd.set_sensitive(not self.config.get('loadLastOpenedAI', True))
-        hd.pack_start(cd, True, True, 0)
-        g.pack_start(hd, False, False, 0)
-        chk_load.connect('toggled', lambda b: cd.set_sensitive(not b.get_active()))
-
-        hf = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        hf.pack_start(Gtk.Label(label='Font size:'), False, False, 0)
-        cf = Gtk.ComboBoxText()
-        for v, l in [('x-small','X-Small'),('small','Small'),('medium','Medium'),('large','Large'),('x-large','X-Large')]:
-            cf.append(v, l)
-        cf.set_active_id(self.config.get('fontSize', 'medium'))
-        hf.pack_start(cf, False, False, 0)
-        g.pack_start(hf, False, False, 0)
-
-        chk_3p = Gtk.CheckButton(label='Allow third-party cookies', active=self.config.get('thirdPartyCookies', True))
-        g.pack_start(chk_3p, False, False, 0)
-
-        chk_blk = Gtk.CheckButton(label='Enable domain blocking', active=self.config.get('blockingEnabled', True))
-        g.pack_start(chk_blk, False, False, 0)
-
-        chk_ext = Gtk.CheckButton(label='Open external links in browser', active=self.config.get('openExternalLinks', False))
-        g.pack_start(chk_ext, False, False, 0)
-
-        hu = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        hu.pack_start(Gtk.Label(label='Update frequency:'), False, False, 0)
-        cu = Gtk.ComboBoxText()
-        for v, l in [('1','Daily'),('3','Every 3 days'),('7','Weekly'),('-1','Manual')]:
-            cu.append(v, l)
-        cu.set_active_id(str(self.config.get('updateFrequencyDays',3)))
-        hu.pack_start(cu, False, False, 0)
-        g.pack_start(hu, False, False, 0)
-
-        lu = Gtk.Label(label='Last updated: ' + str(self.config.get('lastUpdate','Never')), xalign=0)
-        g.pack_start(lu, False, False, 0)
-
-        stb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        ccb = Gtk.Button(label='Clear Cache')
-        cab = Gtk.Button(label='Clear All Data')
-        ccb.connect('clicked', lambda b: self._cache_dialog(d, ccb))
-        cab.connect('clicked', lambda b: self._clear_all_dialog(d, cab))
-        stb.pack_start(ccb, False, False, 0)
-        stb.pack_start(cab, False, False, 0)
-        g.pack_start(stb, False, False, 0)
-
-        nb.append_page(g, Gtk.Label(label='General'))
-
-        # ── Network ──
-        nw = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        nw.set_margin_start(12); nw.set_margin_end(12); nw.set_margin_top(12)
-
-        chk_pr = Gtk.CheckButton(label='Enable proxy', active=self.config.get('proxyEnabled', False))
-        nw.pack_start(chk_pr, False, False, 0)
-
-        chk_sys = Gtk.CheckButton(label='Use system proxy', active=self.config.get('useSystemProxy', False))
-        chk_sys.set_margin_start(20)
-        nw.pack_start(chk_sys, False, False, 0)
-
-        hp = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        nw.pack_start(hp, False, False, 0)
-
-        cp = Gtk.ComboBoxText()
-        cp.append('http','HTTP'); cp.append('socks5','SOCKS5')
-        cp.set_active_id(self.config.get('proxyType','http'))
-        hp.pack_start(cp, False, False, 0)
-        eph = Gtk.Entry(); eph.set_placeholder_text('Host'); eph.set_text(self.config.get('proxyHost',''))
-        hp.pack_start(eph, True, True, 0)
-        epp = Gtk.Entry(); epp.set_placeholder_text('Port'); epp.set_width_chars(6); epp.set_text(self.config.get('proxyPort',''))
-        hp.pack_start(epp, False, False, 0)
-
-        def _on_pr_toggle(b):
-            chk_sys.set_sensitive(b.get_active())
-            c = not (b.get_active() and chk_sys.get_active())
-            cp.set_sensitive(c); eph.set_sensitive(c); epp.set_sensitive(c)
-        chk_pr.connect('toggled', _on_pr_toggle)
-        chk_sys.connect('toggled', lambda b: _on_pr_toggle(chk_pr))
-        _on_pr_toggle(chk_pr)
-
-        nb.append_page(nw, Gtk.Label(label='Network'))
-
-        # ── Services ──
-        st = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        st.set_margin_start(12); st.set_margin_end(12); st.set_margin_top(12)
-
-        svc_search = Gtk.SearchEntry()
-        svc_search.set_placeholder_text('Search services...')
-        svc_search.set_margin_bottom(4)
-        st.pack_start(svc_search, False, False, 0)
-
-        ss = Gtk.ScrolledWindow()
-        sl = Gtk.ListBox()
-
-        def rebuild_service_settings(search_text=''):
-            for c in sl.get_children(): sl.remove(c)
-            eids = set(self.config.get('enabledServices', []))
-            order = self.config.get('serviceOrder', [])
-            sorted_svcs = sorted(self.services_data, key=lambda s: order.index(self.gen_id(s[0])) if self.gen_id(s[0]) in order else 999)
-            q = search_text.lower().strip() if search_text else ''
-            filtered = [s for s in sorted_svcs if not q or (s[0] and q in s[0].lower())]
-            for svc in filtered:
-                sid = self.gen_id(svc[0])
-                ie = sid in eids
-                row = Gtk.ListBoxRow()
-                rh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                sw = Gtk.Switch()
-                sw.set_active(ie)
-                sw.connect('notify::active', lambda s, p, i=sid: self._on_svc_toggle(i, s.get_active()))
-                rh.pack_start(sw, False, False, 0)
-
-                color = sanitize_color(svc[4] if len(svc) > 4 else '')
-                dot = Gtk.DrawingArea()
-                dot.set_size_request(10, 10)
-                dot.set_valign(Gtk.Align.CENTER)
-                cr = color
-                dot.connect('draw', lambda w, c: c.set_source_rgba(cr.red, cr.green, cr.blue, 1) or c.arc(5, 5, 5, 0, 6.283) or c.fill())
-                rh.pack_start(dot, False, False, 0)
-
-                vb_info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-                nl = Gtk.Label(label=svc[0], xalign=0)
-                nl.set_markup(f'<b>{svc[0]}</b>')
-                nl.set_use_markup(True)
-                vb_info.pack_start(nl, False, False, 0)
-
-                # Badges row
-                badge_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-                typ = svc[2] if len(svc) > 2 else ''
-                priv = svc[3] if len(svc) > 3 else ''
-                if typ:
-                    cls = 'bdg-free' if typ.lower() == 'free' else 'bdg-freemium' if typ.lower() == 'freemium' else 'bdg-paid'
-                    bl = Gtk.Label(label=typ)
-                    bl.get_style_context().add_class(cls)
-                    badge_box.pack_start(bl, False, False, 0)
-                if priv:
-                    cls2 = 'bdg-priv' if priv.lower() == 'privacy focused' else 'bdg-friendly' if priv.lower() == 'privacy friendly' else 'bdg-nopriv'
-                    bl2 = Gtk.Label(label=priv)
-                    bl2.get_style_context().add_class(cls2)
-                    badge_box.pack_start(bl2, False, False, 0)
-                vb_info.pack_start(badge_box, False, False, 0)
-
-                rh.pack_start(vb_info, True, True, 0)
-
-                ub = Gtk.Button(label='\u25b2'); ub.set_size_request(22, 22)
-                ub.connect('clicked', lambda b, i=sid: self._move_svc(i, -1))
-                rh.pack_start(ub, False, False, 0)
-                db = Gtk.Button(label='\u25bc'); db.set_size_request(22, 22)
-                db.connect('clicked', lambda b, i=sid: self._move_svc(i, 1))
-                rh.pack_start(db, False, False, 0)
-
-                row.add(rh); sl.add(row)
-            sl.show_all()
-
-        svc_search.connect('search-changed', lambda e: rebuild_service_settings(e.get_text()))
-        rebuild_service_settings()
-        self._rebuild_settings_list = rebuild_service_settings
-
-        ss.add(sl); st.pack_start(ss, True, True, 0)
-        nb.append_page(st, Gtk.Label(label='Services'))
-
-        # ── Injection ──
-        ij = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        ij.set_margin_start(12); ij.set_margin_end(12); ij.set_margin_top(12)
-
-        ij.pack_start(Gtk.Label(label='Custom JavaScript', xalign=0), False, False, 0)
-        tvj = Gtk.TextView(); tvj.set_wrap_mode(Gtk.WrapMode.WORD_CHAR); tvj.set_size_request(-1, 100)
-        bj = tvj.get_buffer(); bj.set_text(self.config.get('customJs',''))
-        swj = Gtk.ScrolledWindow(); swj.add(tvj); ij.pack_start(swj, True, True, 0)
-
-        ij.pack_start(Gtk.Label(label='Custom CSS', xalign=0), False, False, 0)
-        tvc = Gtk.TextView(); tvc.set_wrap_mode(Gtk.WrapMode.WORD_CHAR); tvc.set_size_request(-1, 100)
-        bc = tvc.get_buffer(); bc.set_text(self.config.get('customCss',''))
-        swc = Gtk.ScrolledWindow(); swc.add(tvc); ij.pack_start(swc, True, True, 0)
-
-        nb.append_page(ij, Gtk.Label(label='Injection'))
-
-        # ── About ──
-        ab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        ab.set_margin_start(12); ab.set_margin_end(12); ab.set_margin_top(12)
-
-        # App icon
-        icon_path = os.path.join(BASE, 'icon.png')
-        if os.path.exists(icon_path):
-            icon_pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(icon_path, 48, 48, True)
-            icon_img = Gtk.Image.new_from_pixbuf(icon_pix)
-            icon_img.set_margin_bottom(4)
-            ab.pack_start(icon_img, False, False, 0)
-
-        l_ab = Gtk.Label(label='AI Hub for Linux', xalign=0)
-        l_ab.set_markup('<b>AI Hub for Linux</b>')
-        ab.pack_start(l_ab, False, False, 0)
-        ab.pack_start(Gtk.Label(label='Version 0.2.1-beta (Python - Linux Native)', xalign=0), False, False, 0)
-        ab.pack_start(Gtk.Label(label='All-in-one AI assistants desktop application', xalign=0), False, False, 0)
-
-        sep1 = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
-        sep1.set_margin_top(8); sep1.set_margin_bottom(8)
-        ab.pack_start(sep1, False, False, 0)
-
-        # Credits
-        l_cr = Gtk.Label(label='Credits', xalign=0)
-        l_cr.set_markup('<b>Credits</b>')
-        ab.pack_start(l_cr, False, False, 0)
-
-        def make_link(text, desc, url):
-            bx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            bx.set_margin_start(4)
-            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-            vb.pack_start(Gtk.Label(label=text, xalign=0), False, False, 0)
-            if desc:
-                d = Gtk.Label(xalign=0)
-                d.set_markup(f'<span size="small" color="#808488">{desc}</span>')
-                vb.pack_start(d, False, False, 0)
-            bx.pack_start(vb, True, True, 0)
-            btn = Gtk.Button(label='Open')
-            btn.connect('clicked', lambda b: self._open_url(url))
-            bx.pack_start(btn, False, False, 0)
-            return bx
-
-        ab.pack_start(make_link('AI Hub Android', 'Original Android app by SilentCoder', 'https://github.com/SilentCoderHere/aihub'), False, False, 0)
-        ab.pack_start(make_link('AI Hub for Linux', 'Linux desktop port', 'https://github.com/Daskashk/aihub-desktop'), False, False, 0)
-
-        sep2 = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
-        sep2.set_margin_top(8); sep2.set_margin_bottom(8)
-        ab.pack_start(sep2, False, False, 0)
-
-        # Community
-        l_comm = Gtk.Label(label='Community', xalign=0)
-        l_comm.set_markup('<b>Community</b>')
-        ab.pack_start(l_comm, False, False, 0)
-        ab.pack_start(make_link('AI Hub Matrix Group', 'Official AI Hub community on Matrix', 'https://matrix.to/#/#aihub-silentcoder:matrix.org'), False, False, 0)
-        ab.pack_start(make_link('Topic Guild Matrix Group', "Daskashk's community on Matrix", 'https://matrix.to/#/#topic-guild:matrix.org'), False, False, 0)
-        ab.pack_start(make_link('Topic Guild Telegram', 'Join on Telegram', 'https://t.me/topicsguild'), False, False, 0)
-
-        sep3 = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
-        sep3.set_margin_top(8); sep3.set_margin_bottom(8)
-        ab.pack_start(sep3, False, False, 0)
-
-        # Feedback
-        l_fb = Gtk.Label(label='Feedback', xalign=0)
-        l_fb.set_markup('<b>Feedback</b>')
-        ab.pack_start(l_fb, False, False, 0)
-        ab.pack_start(make_link('Request New AI Service', 'Suggest a new AI service to be added', 'https://github.com/SilentCoderHere/aihub/issues/new?template=new_ai_service_request.yml'), False, False, 0)
-        ab.pack_start(make_link('Report a Bug', 'Report an issue with the desktop app', 'https://github.com/Daskashk/aihub-desktop/issues/new'), False, False, 0)
-
-        sep4 = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
-        sep4.set_margin_top(8); sep4.set_margin_bottom(8)
-        ab.pack_start(sep4, False, False, 0)
-
-        ab.pack_start(Gtk.Label(label='Licensed under GPL-3.0', xalign=0), False, False, 0)
-
-        nb.append_page(ab, Gtk.Label(label='About'))
-
-        d.get_content_area().show_all()
-        r = d.run()
-
-        if r == Gtk.ResponseType.OK:
-            self.config['loadLastOpenedAI'] = chk_load.get_active()
-            self.config['defaultService'] = cd.get_active_id() or ''
-            self.config['fontSize'] = cf.get_active_id() or 'medium'
-            self.config['thirdPartyCookies'] = chk_3p.get_active()
-            self.config['blockingEnabled'] = chk_blk.get_active()
-            self.config['openExternalLinks'] = chk_ext.get_active()
-            self.config['proxyEnabled'] = chk_pr.get_active()
-            self.config['useSystemProxy'] = chk_sys.get_active()
-            self.config['proxyType'] = cp.get_active_id() or 'http'
-            self.config['proxyHost'] = eph.get_text()
-            self.config['proxyPort'] = epp.get_text()
-            self.config['updateFrequencyDays'] = int(cu.get_active_id() or '3')
-            si, ei = bj.get_bounds(); self.config['customJs'] = bj.get_text(si, ei, True)
-            si2, ei2 = bc.get_bounds(); self.config['customCss'] = bc.get_text(si2, ei2, True)
-            self.save_config()
-            self._rebuild_list()
-            GLib.idle_add(lambda: self._flash('Saved') or False)
-
-        d.destroy()
-
-    def _on_svc_toggle(self, sid, active):
-        e = list(self.config.get('enabledServices', []))
-        if active:
-            if sid not in e:
-                e.append(sid)
-                o = list(self.config.get('serviceOrder', []))
-                if sid not in o: o.append(sid); self.config['serviceOrder'] = o
-        elif len(e) > 1 and sid in e:
-            e.remove(sid)
-            if sid in self.service_views: self.close_service(sid)
-        self.config['enabledServices'] = e
-        self.save_config()
-        self._rebuild_list()
-
-    def _move_svc(self, sid, d):
-        o = list(self.config.get('serviceOrder', []))
-        i = o.index(sid) if sid in o else -1
-        if i < 0: return
-        ni = i + d
-        if ni < 0 or ni >= len(o): return
-        o[i], o[ni] = o[ni], o[i]
-        self.config['serviceOrder'] = o
-        self.save_config()
-        self._rebuild_list()
-        if hasattr(self, '_rebuild_settings_list') and self._rebuild_settings_list:
-            self._rebuild_settings_list()
-
-
-if __name__ == '__main__':
-    app = AIHubApp()
-    sys.exit(app.run(sys.argv))
+        
+        # Check if service already has a tab
+        for i in range(self._tab_widget.count()):
+            widget = self._tab_widget.widget(i)
+            if QTWEBENGINE_AVAILABLE and hasattr(widget, 'load'):
+                # For now, just focus on it
+                self._tab_widget.setCurrentIndex(i)
+                return
+        
+        # Create new tab
+        view = self._create_service_tab(service)
+        idx = self._tab_widget.addTab(view, service["name"])
+        self._tab_widget.setCurrentIndex(idx)
+        
+        # Save last opened
+        self._config["last_service_id"] = service_id
+        save_config(self._config)
+    
+    def _on_tab_bar_middle_click(self, index: int) -> None:
+        """Handle middle click on tab bar."""
+        widget = self._tab_widget.widget(index)
+        if QTWEBENGINE_AVAILABLE and hasattr(widget, 'deleteLater'):
+            self._tab_widget.removeTab(index)
+    
+    # -------------------------------------------------------------------
+    # Settings dialog (nested class)
+    # -------------------------------------------------------------------------
+    
+    class SettingsDialog(QDialog):
+        """Settings dialog for AI Hub."""
+        
+        def __init__(self, config: Dict[str, Any], parent: Optional[QWidget] = None):
+            super().__init__(parent)
+            self._config = config
+            self._original_config = dict(config)
+            
+            self.setWindowTitle("Settings")
+            self.resize(500, 600)
+            self.setModal(True)
+            
+            self._init_ui()
+        
+        def _init_ui(self) -> None:
+            """Initialize the settings UI."""
+            layout = QVBoxLayout(self)
+            
+            # Create tabs
+            tab_widget = QTabWidget()
+            
+            # General tab
+            general_widget = self._create_general_tab()
+            tab_widget.addTab(general_widget, "General")
+            
+            # Network tab
+            network_widget = self._create_network_tab()
+            tab_widget.addTab(network_widget, "Network")
+            
+            # Injection tab
+            injection_widget = self._create_injection_tab()
+            tab_widget.addTab(injection_widget, "Injection")
+            
+            # About tab
+            about_widget = self._create_about_tab()
+            tab_widget.addTab(about_widget, "About")
+            
+            layout.addWidget(tab_widget)
+            
+            # Buttons
+            button_box = QDialogButtonBox(
+                QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+            )
+            button_box.accepted.connect(self.accept)
+            button_box.rejected.connect(self.reject)
+            layout.addWidget(button_box)
+        
+        def _create_general_tab(self) -> QWidget:
+            """Create the general settings tab."""
+            widget = QWidget()
+            layout = QVBoxLayout(widget)
+            
+            # Font size
+            font_group = QGroupBox("Appearance")
+            font_layout = QVBoxLayout(font_group)
+            
+            self._font_size_spin = QSpinBox()
+            self._font_size_spin.setRange(10, 32)
+            self._font_size_spin.setValue(self._config.get("font_size", 16))
+            font_layout.addWidget(QLabel("Font Size:"))
+            font_layout.addWidget(self._font_size_spin)
+            
+            self._font_family_combo = QComboBox()
+            self._font_family_combo.addItems(["sans-serif", "serif", "monospace", "Arial", "Roboto"])
+            self._font_family_combo.setCurrentText(self._config.get("font_family", "sans-serif"))
+            font_layout.addWidget(QLabel("Font Family:"))
+            font_layout.addWidget(self._font_family_combo)
+            
+            self._enable_zoom_check = QCheckBox("Enable zoom controls")
+            self._enable_zoom_check.setChecked(self._config.get("enable_zoom", True))
+            font_layout.addWidget(self._enable_zoom_check)
+            
+            self._desktop_view_check = QCheckBox("Desktop view mode")
+            self._desktop_view_check.setChecked(self._config.get("desktop_view", False))
+            font_layout.addWidget(self._desktop_view_check)
+            
+            layout.addWidget(font_group)
+            
+            # Services
+            services_group = QGroupBox("Services")
+            services_layout = QVBoxLayout(services_group)
+            
+            self._enable_services_check = QCheckBox("Enable AI Hub services")
+            # enabled_services is a list, convert to boolean for checkbox
+            enabled_services = self._config.get("enabled_services", [s["id"] for s in DEFAULT_AI_SERVICES])
+            self._enable_services_check.setChecked(len(enabled_services) > 0)
+            services_layout.addWidget(self._enable_services_check)
+            
+            layout.addWidget(services_group)
+            
+            # Buttons to manage services
+            btn_layout = QHBoxLayout()
+            self._manage_services_btn = QPushButton("Manage Services...")
+            self._manage_services_btn.clicked.connect(self._manage_services)
+            btn_layout.addWidget(self._manage_services_btn)
+            
+            self._add_service_btn = QPushButton("Add Service...")
+            self._add_service_btn.clicked.connect(self._add_service)
+            btn_layout.addWidget(self._add_service_btn)
+            
+            layout.addLayout(btn_layout)
+            
+            return widget
+        
+        def _create_network_tab(self) -> QWidget:
+            """Create the network settings tab."""
+            widget = QWidget()
+            layout = QVBoxLayout(widget)
+            
+            # Proxy settings
+            proxy_group = QGroupBox("Proxy")
+            proxy_layout = QVBoxLayout(proxy_group)
+            
+            self._proxy_enabled_check = QCheckBox("Use proxy")
+            self._proxy_enabled_check.setChecked(self._config.get("proxy_enabled", False))
+            proxy_layout.addWidget(self._proxy_enabled_check)
+            
+            proxy_type_layout = QHBoxLayout()
+            proxy_type_layout.addWidget(QLabel("Type:"))
+            self._proxy_type_combo = QComboBox()
+            self._proxy_type_combo.addItems(["HTTP", "SOCKS5"])
+            self._proxy_type_combo.setCurrentText(
+                self._config.get("proxy_type", "HTTP")
+            )
+            proxy_type_layout.addWidget(self._proxy_type_combo)
+            proxy_layout.addLayout(proxy_type_layout)
+            
+            proxy_host_layout = QHBoxLayout()
+            proxy_host_layout.addWidget(QLabel("Host:"))
+            self._proxy_host_edit = QLineEdit(self._config.get("proxy_host", ""))
+            proxy_host_layout.addWidget(self._proxy_host_edit)
+            proxy_layout.addLayout(proxy_host_layout)
+            
+            proxy_port_layout = QHBoxLayout()
+            proxy_port_layout.addWidget(QLabel("Port:"))
+            self._proxy_port_spin = QSpinBox()
+            self._proxy_port_spin.setRange(1, 65535)
+            self._proxy_port_spin.setValue(self._config.get("proxy_port", 8080))
+            proxy_port_layout.addWidget(self._proxy_port_spin)
+            proxy_layout.addLayout(proxy_port_layout)
+            
+            layout.addWidget(proxy_group)
+            
+            # Domain blocking
+            blocking_group = QGroupBox("Domain Blocking")
+            blocking_layout = QVBoxLayout(blocking_group)
+            
+            self._block_ads_check = QCheckBox("Block ads and trackers")
+            self._block_ads_check.setChecked(self._config.get("block_ads_trackers", True))
+            blocking_layout.addWidget(self._block_ads_check)
+            
+            self._third_party_cookies_check = QCheckBox("Allow third-party cookies")
+            self._third_party_cookies_check.setChecked(self._config.get("third_party_cookies", True))
+            blocking_layout.addWidget(self._third_party_cookies_check)
+            
+            layout.addWidget(blocking_group)
+            
+            # Update frequency
+            freq_group = QGroupBox("Updates")
+            freq_layout = QVBoxLayout(freq_group)
+            
+            self._update_freq_spin = QSpinBox()
+            self._update_freq_spin.setRange(1, 30)
+            self._update_freq_spin.setValue(self._config.get("update_frequency", 3))
+            freq_layout.addWidget(QLabel("Check for updates every (days):"))
+            freq_layout.addWidget(self._update_freq_spin)
+            
+            layout.addWidget(freq_group)
+            
+            return widget
+        
+        def _create_injection_tab(self) -> QWidget:
+            """Create the JavaScript/CSS injection tab."""
+            widget = QWidget()
+            layout = QVBoxLayout(widget)
+            
+            # Custom CSS
+            css_group = QGroupBox("Custom CSS Injection")
+            css_layout = QVBoxLayout(css_group)
+            
+            self._custom_css_edit = QTextEdit()
+            self._custom_css_edit.setPlainText(self._config.get("custom_css", ""))
+            self._custom_css_edit.setMaximumHeight(150)
+            css_layout.addWidget(QLabel("Inject CSS:"))
+            css_layout.addWidget(self._custom_css_edit)
+            
+            layout.addWidget(css_group)
+            
+            # Custom JS
+            js_group = QGroupBox("Custom JavaScript Injection")
+            js_layout = QVBoxLayout(js_group)
+            
+            self._custom_js_edit = QTextEdit()
+            self._custom_js_edit.setPlainText(self._config.get("custom_js", ""))
+            self._custom_js_edit.setMaximumHeight(150)
+            js_layout.addWidget(QLabel("Inject JavaScript:"))
+            js_layout.addWidget(self._custom_js_edit)
+            
+            layout.addWidget(js_group)
+            
+            # Reset buttons
+            reset_layout = QHBoxLayout()
+            self._reset_css_btn = QPushButton("Reset CSS")
+            self._reset_css_btn.clicked.connect(self._reset_css)
+            reset_layout.addWidget(self._reset_css_btn)
+            
+            self._reset_js_btn = QPushButton("Reset JS")
+            self._reset_js_btn.clicked.connect(self._reset_js)
+            reset_layout.addWidget(self._reset_js_btn)
+            
+            layout.addLayout(reset_layout)
+            
+            return widget
+        
+        def _create_about_tab(self) -> QWidget:
+            """Create the about tab."""
+            widget = QWidget()
+            layout = QVBoxLayout(widget)
+            
+            layout.addWidget(QLabel(f"{APP_NAME} {VERSION}"))
+            layout.addWidget(QLabel("Privacy-first, open-source AI assistant aggregator"))
+            layout.addWidget(QLabel("Based on the Android AI Hub app by Silent Coder"))
+            layout.addStretch()
+            
+            return widget
+        
+        def _reset_css(self) -> None:
+            """Reset CSS to default."""
+            self._custom_css_edit.clear()
+        
+        def _reset_js(self) -> None:
+            """Reset JavaScript to default."""
+            self._custom_js_edit.clear()
+        
+        def _manage_services(self) -> None:
+            """Manage AI services."""
+            QMessageBox.information(self, "Manage Services", 
+                                 "Service management will be available in a future release.")
+        
+        def _add_service(self) -> None:
+            """Add a new AI service."""
+            QMessageBox.information(self, "Add Service", 
+                                 "Service addition will be available in a future release.")
+        
+        def get_config(self) -> Dict[str, Any]:
+            """Return the current configuration."""
+            return self._config
+    
+    # -------------------------------------------------------------------
+    # Main entry point
+    # -------------------------------------------------------------------------
+    
+def main() -> None:
+    """Main entry point for AI Hub."""
+    # Initialize application
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(VERSION)
+    org = QLocale.system().name()[:2].upper()
+    app.setOrganizationName(ORG_NAME)
+    
+    # Load configuration
+    config = load_config()
+    
+    # Create main window
+    window = AiHubWindow(config)
+    window.show()
+    
+    # Load settings on close
+    def on_close():
+        save_config(config)
+    
+    # Connect application about to quit
+    app.aboutToQuit.connect(on_close)
+    
+    # Run application
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
