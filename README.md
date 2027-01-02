@@ -1,3 +1,5 @@
+⚠️ Not ready for use, stopped development ⚠️
+
 <div align="center">
 
 > **AI Hub for Linux**
